@@ -1,2 +1,4 @@
-robinhood-api
-robinhood-gold-card-api
+# Built binaries — anchored to the repo root so the cmd/robinhood-api/
+# entrypoint directory is not ignored at depth.
+/robinhood-api
+/robinhood-gold-card-api
