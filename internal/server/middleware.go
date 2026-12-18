@@ -4,7 +4,10 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"time"
+
+	"github.com/rajkumaar23/robinhood-gold-card-api/internal/config"
 )
 
 type statusRecorder struct {
@@ -38,17 +41,51 @@ func recoveryMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// corsMiddleware allows every origin (the pre-hardening behavior; see the
-// CORS_ALLOWED_ORIGINS config for the hardened version).
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// maxRequestBodyBytes caps request bodies on the data routes — they are
+// small JSON documents; anything larger is abusive.
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
+
+// corsAllowed reports whether r's Origin is permitted under cfg.
+func corsAllowed(r *http.Request, cfg config.CORS) bool {
+	if cfg.AllowAll {
+		return true
+	}
+	origin := r.Header.Get("Origin")
+	return origin != "" && slices.Contains(cfg.AllowedOrigins, origin)
+}
+
+// writeCORSHeaders sets the CORS response headers when r's Origin is allowed
+// and reports whether it was. With no configuration it emits nothing — the
+// secure default, since the intended clients are scripts and monitors, not
+// browsers.
+func writeCORSHeaders(w http.ResponseWriter, r *http.Request, cfg config.CORS) bool {
+	if !corsAllowed(r, cfg) {
+		return false
+	}
+	if cfg.AllowAll {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+		w.Header().Set("Vary", "Origin")
+	}
+	return true
+}
+
+// corsMiddleware adds CORS headers to responses for allowed origins.
+func corsMiddleware(cfg config.CORS) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeCORSHeaders(w, r, cfg)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// maxBytesMiddleware caps the request body size; oversize bodies make the
+// JSON decoder fail, which the handlers translate into 413.
+func maxBytesMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		next.ServeHTTP(w, r)
 	})
 }

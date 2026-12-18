@@ -19,6 +19,20 @@ import (
 
 const baseURL = "https://api.robinhood.com/creditcard"
 
+const (
+	// clientTimeout bounds every round trip to Robinhood so a hung upstream
+	// can never pin a request goroutine indefinitely.
+	clientTimeout = 30 * time.Second
+	// maxCachedTokens bounds the in-memory session-token cache; it is keyed
+	// by caller-supplied usernames, so it must not grow without limit.
+	maxCachedTokens = 128
+	// maxErrorBodyBytes caps how much of an upstream error body is read into
+	// error messages.
+	maxErrorBodyBytes = 4096
+	// maxResponseBytes caps how much of an upstream success body is decoded.
+	maxResponseBytes = 10 << 20 // 10 MiB
+)
+
 // Credentials are the Robinhood session credentials required on every API
 // call. They are supplied per request by the caller and never stored.
 type Credentials struct {
@@ -84,8 +98,8 @@ type Client struct {
 // NewClient returns a Client ready for use.
 func NewClient() *Client {
 	return &Client{
-		http:   http.DefaultClient,
-		tokens: NewTokenCache(),
+		http:   &http.Client{Timeout: clientTimeout},
+		tokens: NewTokenCache(maxCachedTokens),
 	}
 }
 
@@ -241,7 +255,7 @@ func (c *Client) login(ctx context.Context, creds Credentials) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return "", fmt.Errorf("status %d: %s", resp.StatusCode, b)
 	}
 
@@ -249,7 +263,7 @@ func (c *Client) login(ctx context.Context, creds Credentials) (string, error) {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&result); err != nil {
 		return "", err
 	}
 	expiresAt := jwtExpiry(result.AccessToken, time.Duration(result.ExpiresIn)*time.Second)
@@ -280,9 +294,9 @@ func (c *Client) graphql(ctx context.Context, creds Credentials, token, query, o
 		c.tokens.Invalidate(creds.Username)
 	}
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, b)
 	}
 
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out)
 }

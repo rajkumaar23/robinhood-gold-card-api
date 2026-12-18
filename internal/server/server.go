@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/rajkumaar23/robinhood-gold-card-api/internal/config"
 	"github.com/rajkumaar23/robinhood-gold-card-api/internal/robinhood"
 )
 
@@ -17,12 +18,13 @@ type RobinhoodAPI interface {
 
 // Server holds the HTTP layer's dependencies.
 type Server struct {
-	rh RobinhoodAPI
+	rh   RobinhoodAPI
+	cors config.CORS
 }
 
-// New returns a Server backed by rh.
-func New(rh RobinhoodAPI) *Server {
-	return &Server{rh: rh}
+// New returns a Server backed by rh with the given CORS policy.
+func New(rh RobinhoodAPI, cors config.CORS) *Server {
+	return &Server{rh: rh, cors: cors}
 }
 
 // Handler builds the route table wrapped in the middleware chain.
@@ -31,10 +33,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.Handle("POST /balance", s.protect(s.handleBalance))
 	mux.Handle("POST /transactions", s.protect(s.handleTransactions))
+	// Browsers send a preflight OPTIONS before a cross-origin POST with a
+	// JSON content type; answer it without touching the data routes.
+	mux.HandleFunc("OPTIONS /balance", s.handlePreflight)
+	mux.HandleFunc("OPTIONS /transactions", s.handlePreflight)
 	return recoveryMiddleware(loggingMiddleware(mux))
 }
 
-// protect applies the CORS middleware to a data route.
+// protect applies the CORS and request-body-size middleware to a data route.
 func (s *Server) protect(next http.HandlerFunc) http.Handler {
-	return corsMiddleware(next)
+	return maxBytesMiddleware(corsMiddleware(s.cors)(next))
 }
