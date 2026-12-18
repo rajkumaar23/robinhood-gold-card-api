@@ -1,38 +1,96 @@
+<div align="center">
+
 # robinhood-gold-card-api
 
-A minimal Go HTTP service that exposes the Robinhood Gold Card credit card API — balance and transactions — over a few simple endpoints.
+**A minimal, stateless Go service that turns the Robinhood Gold Card's private credit-card API into a clean JSON HTTP interface — balance, transactions, health.**
 
-> The API endpoints, authentication flow, and request/response structure were discovered by reverse engineering the Robinhood iOS app using a MITM proxy.
+[![Publish to GHCR](https://github.com/rajkumaar23/robinhood-gold-card-api/actions/workflows/publish.yml/badge.svg)](https://github.com/rajkumaar23/robinhood-gold-card-api/actions/workflows/publish.yml)
+![Go 1.22](https://img.shields.io/badge/Go-1.22-00ADD8?logo=go&logoColor=white)
+![Platforms](https://img.shields.io/badge/platforms-amd64%20%26%20arm64-2496ED?logo=docker&logoColor=white)
+![Runtime](https://img.shields.io/badge/image-scratch-181717?logo=docker&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-F5A623.svg)
 
-## Run
+</div>
 
-```bash
-go run main.go
-# PORT=9000 go run main.go  # optional, defaults to 8080
+> [!IMPORTANT]
+> **Unofficial — reverse-engineered.** The endpoints, authentication flow, and request/response structures were discovered by MITM-proxying the Robinhood iOS app. This project is not affiliated with, endorsed by, or supported by Robinhood. It runs entirely on your own infrastructure with your own credentials.
+
+---
+
+## Why?
+
+Robinhood exposes no public API for the Gold Card credit account. This service replays the mobile app's own calls — `auth/login` plus a GraphQL `creditAccount` / `transactionSearch` query — and re-exposes them as three boring, predictable HTTP endpoints you can point any script, dashboard, or monitor at.
+
+- **One file, one dependency.** A single `main.go`; the only module is `golang-jwt/jwt/v5`, used solely to read a token's `exp` claim.
+- **Scratch-based image.** The runtime container is [`scratch`](Dockerfile) — CA certs and one static binary. No shell, no package manager, no patch surface.
+- **Stateless.** Nothing is written to disk. Credentials ride in each request; the server keeps only a short-lived session token in memory.
+- **Multi-arch.** `linux/amd64` and `linux/arm64` are published to GHCR on every push to `main` and every `v*` tag.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as robinhood-gold-card-api
+    participant RH as api.robinhood.com
+
+    C->>S: POST /balance (credentials in body)
+    S->>S: session token cached for this username?
+    alt cache miss or expired
+        S->>RH: POST /creditcard/auth/login
+        RH-->>S: access_token (+ exp claim)
+    end
+    S->>RH: POST /creditcard/graphql (Bearer token)
+    RH-->>S: balances.currentMicro
+    S-->>C: { "balance": 148.09 }
 ```
 
-Docker:
+Every request runs through the same middleware chain: **request logging → panic recovery → CORS** (CORS wraps only the two data routes; `/health` skips it).
+
+## Quick start
+
+### Prerequisites
+
+- Go 1.22+ to run from source, or Docker for the image
+- A Robinhood Gold Card account and the five credentials listed [below](#credentials-all-authenticated-endpoints)
+
+### From source
+
+```bash
+git clone https://github.com/rajkumaar23/robinhood-gold-card-api.git
+cd robinhood-gold-card-api
+go run main.go
+# → robinhood-api listening on :8080
+```
+
+### With Docker
 
 ```bash
 docker build -t robinhood-gold-card-api .
 docker run --rm -p 8080:8080 robinhood-gold-card-api
 ```
 
-Or use the included [`docker-compose.yml`](docker-compose.yml) (maps host port `7342` to the container's `8080`).
+### With Docker Compose
 
-## Endpoints
-
-### `GET /health`
-
-Liveness/readiness probe. No auth, no request body, no upstream calls — returns `200` as long as the process is serving:
-
-```json
-{ "status": "ok" }
+```bash
+docker compose up -d    # maps host 7342 → container 8080
 ```
 
-### Authenticated endpoints
+### Prebuilt image
 
-`POST /balance` and `POST /transactions` accept a JSON body. All fields in the **Credentials** section are required — they are sent with every request and never persisted by the server.
+```bash
+docker pull ghcr.io/rajkumaar23/robinhood-gold-card-api:main
+```
+
+## API reference
+
+All endpoints speak plain JSON over HTTP. The two data routes require your credentials on **every** call.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/health` | — | Liveness probe; always `200` while the process serves |
+| `POST` | `/balance` | credentials | Current statement balance |
+| `POST` | `/transactions` | credentials | Recent transactions, sorted and limited as requested |
 
 ### Credentials (all authenticated endpoints)
 
@@ -46,21 +104,33 @@ Liveness/readiness probe. No auth, no request body, no upstream calls — return
 
 ---
 
-### `POST /balance`
+### `GET /health`
 
-Returns the current statement balance.
+No auth, no request body, no upstream calls — returns `200` as long as the process is serving. Made for liveness/readiness probes and uptime monitors.
 
 ```bash
-curl -s http://localhost:8080/balance -H 'Content-Type: application/json' -d '{
-  "username": "you@example.com",
-  "password": "***",
-  "device_token": "...",
-  "client_id": "...",
-  "credit_customer_id": "..."
-}'
+curl -s http://localhost:8080/health
+# { "status": "ok" }
 ```
 
-**Response**
+---
+
+### `POST /balance`
+
+Returns the current statement balance in dollars.
+
+```bash
+curl -s http://localhost:8080/balance \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "username": "you@example.com",
+    "password": "***",
+    "device_token": "***",
+    "client_id": "...",
+    "credit_customer_id": "..."
+  }'
+```
+
 ```json
 { "balance": 148.09 }
 ```
@@ -69,7 +139,7 @@ curl -s http://localhost:8080/balance -H 'Content-Type: application/json' -d '{
 
 ### `POST /transactions`
 
-Returns transactions up to the requested limit. Filtering by `status`/`visibility` is left to the caller.
+Returns transactions up to the requested limit, newest first by default. Filtering by `status`/`visibility` is left to the caller.
 
 **Additional fields**
 
@@ -79,7 +149,6 @@ Returns transactions up to the requested limit. Filtering by `status`/`visibilit
 | `sort_field` | string | `"TIME"` | Field to sort by |
 | `sort_ascending` | bool | `false` | Sort direction |
 
-**Response**
 ```json
 [
   {
@@ -93,7 +162,11 @@ Returns transactions up to the requested limit. Filtering by `status`/`visibilit
 ]
 ```
 
-## Errors
+`description` is assembled from the merchant's raw name, locality, and subdivision. `type` is `withdrawal` for outbound flows, `deposit` otherwise.
+
+---
+
+### Errors
 
 All failures return a JSON object with an `error` key:
 
@@ -105,19 +178,57 @@ All failures return a JSON object with an `error` key:
 |---|---|
 | `400` | Invalid or incomplete request body |
 | `502` | Upstream Robinhood API failure (login or query failed) |
-| `500` | Unexpected internal error (panics are recovered) |
+| `500` | Unexpected internal error (panics are recovered, never crash the process) |
 
 ## Configuration
 
-| Env var | Default | Description |
+Everything is configured through environment variables — there are no config files, CLI flags, or mounted volumes.
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `8080` | Port to listen on |
-| `TZ` | — | Timezone for transaction dates, e.g. `America/Los_Angeles`. The tzdata database is embedded in the binary, so this works even in the scratch-based Docker image. |
+| `PORT` | `8080` | Port the HTTP server binds to |
+| `TZ` | system timezone | Timezone used to render transaction dates |
 
-## Security notes
+### How the env parameters are fetched
 
-- **Stateless**: no credentials, tokens, or transactions are written to disk.
-- Every request carries its own Robinhood credentials in the body. The only thing the server keeps is a short-lived Robinhood session token, cached in memory per username to avoid re-login on every call; it is invalidated automatically on a `401` from Robinhood.
+**`PORT`** is read with a plain `os.Getenv` and an explicit fallback — no config library, no magic. An unset *or empty* `PORT` both land on `8080`:
+
+```go
+port := os.Getenv("PORT")
+if port == "" {
+    port = "8080"
+}
+// ...
+log.Fatal(http.ListenAndServe(":"+port, nil))
+```
+
+**`TZ`** is never read by this codebase directly. Transaction dates are rendered with Go's `time` package, which consults the `TZ` environment variable itself — and the binary embeds the full timezone database via a blank import, so `TZ` works even inside the shell-less `scratch` image (which has no system zoneinfo):
+
+```go
+import _ "time/tzdata" // embed timezone database for scratch containers
+// ...
+Date: time.UnixMilli(item.TransactionAt).Local().Format("2006-01-02"),
+```
+
+That's why [`docker-compose.yml`](docker-compose.yml) can set `TZ=America/Los_Angeles` and have dates render in Pacific time.
+
+## Security model
+
+- **Your credentials never touch disk.** They are carried in each request body and used only for the lifetime of that call.
+- **The only server-side state** is a short-lived Robinhood session token, cached in memory per username to avoid re-login on every call. It expires with the token's own `exp` claim and is invalidated automatically on any `401` from Robinhood.
+- **Plain HTTP, wide-open CORS.** The service does no TLS and answers `Access-Control-Allow-Origin: *` — it's designed for scripts and monitors on a trusted network. Put it behind a reverse proxy if it needs to leave one.
+- **Least-privilege container.** The Docker image runs as a non-root user with a read-only root filesystem and no capabilities.
+
+## Project structure
+
+```
+.
+├── main.go                       # the whole API: routes, handlers, Robinhood client, middleware
+├── go.mod / go.sum               # single dependency: golang-jwt/jwt/v5
+├── Dockerfile                    # multi-stage: golang:1.22-alpine builder → scratch runtime
+├── docker-compose.yml            # local run, host port 7342 → 8080
+└── .github/workflows/publish.yml # multi-arch build → GHCR on main pushes and v* tags
+```
 
 ## License
 
