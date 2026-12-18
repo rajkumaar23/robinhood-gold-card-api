@@ -1,6 +1,6 @@
 <div align="center">
 
-# robinhood-gold-card-api
+# Robinhood Gold Card API
 
 **A minimal, stateless Go service that turns the Robinhood Gold Card's private credit-card API into a clean JSON HTTP interface — balance, transactions, health.**
 
