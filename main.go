@@ -83,6 +83,7 @@ func main() {
 		port = "8080"
 	}
 
+	http.HandleFunc("/health", loggingMiddleware(recoveryMiddleware(handleHealth)))
 	http.HandleFunc("/balance", loggingMiddleware(recoveryMiddleware(corsMiddleware(handleBalance))))
 	http.HandleFunc("/transactions", loggingMiddleware(recoveryMiddleware(corsMiddleware(handleTransactions))))
 
@@ -91,6 +92,12 @@ func main() {
 }
 
 // --- handlers ---
+
+// handleHealth is a liveness/readiness probe: no auth, no request body, no
+// upstream dependencies. Returns 200 as long as the process is serving.
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	jsonOK(w, map[string]string{"status": "ok"})
+}
 
 func handleBalance(w http.ResponseWriter, r *http.Request) {
 	var creds Credentials
