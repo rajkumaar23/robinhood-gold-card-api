@@ -23,7 +23,7 @@
 
 Robinhood exposes no public API for the Gold Card credit account. This service replays the mobile app's own calls — `auth/login` plus a GraphQL `creditAccount` / `transactionSearch` query — and re-exposes them as three boring, predictable HTTP endpoints you can point any script, dashboard, or monitor at.
 
-- **One file, one dependency.** A single `main.go`; the only module is `golang-jwt/jwt/v5`, used solely to read a token's `exp` claim.
+- **Small and focused.** A handful of small packages under `internal/` (config, Robinhood client, HTTP server); the only module dependency is `golang-jwt/jwt/v5`, used solely to read a token's `exp` claim.
 - **Scratch-based image.** The runtime container is [`scratch`](Dockerfile) — CA certs and one static binary. No shell, no package manager, no patch surface.
 - **Stateless.** Nothing is written to disk. Credentials ride in each request; the server keeps only a short-lived session token in memory.
 - **Multi-arch.** `linux/amd64` and `linux/arm64` are published to GHCR on every push to `main` and every `v*` tag.
@@ -47,7 +47,7 @@ sequenceDiagram
     S-->>C: { "balance": 148.09 }
 ```
 
-Every request runs through the same middleware chain: **request logging → panic recovery → CORS** (CORS wraps only the two data routes; `/health` skips it).
+Every request runs through **request logging → panic recovery**. The two data routes additionally get a CORS check and a 1 MiB request-body cap; `/health` skips both.
 
 ## Quick start
 
@@ -61,7 +61,7 @@ Every request runs through the same middleware chain: **request logging → pani
 ```bash
 git clone https://github.com/rajkumaar23/robinhood-gold-card-api.git
 cd robinhood-gold-card-api
-go run main.go
+go run ./cmd/robinhood-api
 # → robinhood-api listening on :8080
 ```
 
@@ -179,6 +179,8 @@ All failures return a JSON object with an `error` key:
 | Status | Meaning |
 |---|---|
 | `400` | Invalid or incomplete request body |
+| `405` | Wrong HTTP method for the route |
+| `413` | Request body larger than 1 MiB |
 | `502` | Upstream Robinhood API failure (login or query failed) |
 | `500` | Unexpected internal error (panics are recovered, never crash the process) |
 
@@ -190,10 +192,11 @@ Everything is configured through environment variables — there are no config f
 |---|---|---|
 | `PORT` | `8080` | Port the HTTP server binds to |
 | `TZ` | system timezone | Timezone used to render transaction dates |
+| `CORS_ALLOWED_ORIGINS` | *(unset)* | Comma-separated allowed browser origins; `*` allows any. Unset = no CORS headers at all. |
 
 ### How the env parameters are fetched
 
-**`PORT`** is read with a plain `os.Getenv` and an explicit fallback — no config library, no magic. An unset *or empty* `PORT` both land on `8080`:
+**`PORT`** is read with a plain `os.Getenv` and an explicit fallback in `internal/config.Load()` — no config library, no magic. An unset *or empty* `PORT` both land on `8080`:
 
 ```go
 port := os.Getenv("PORT")
@@ -214,23 +217,50 @@ Date: time.UnixMilli(item.TransactionAt).Local().Format("2006-01-02"),
 
 That's why [`docker-compose.yml`](docker-compose.yml) can set `TZ=America/Los_Angeles` and have dates render in Pacific time.
 
+**`CORS_ALLOWED_ORIGINS`** is parsed in the same `Load()` function into an exact-match allowlist — a `*` entry flips a boolean instead of becoming an origin:
+
+```go
+if raw := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); raw != "" {
+    for _, o := range strings.Split(raw, ",") {
+        o = strings.TrimSpace(o)
+        // "*" → allow any origin; anything else → exact-match origin
+    }
+}
+```
+
+Unset or empty means **no CORS headers at all** — the secure default.
+
 ## Security model
 
 - **Your credentials never touch disk.** They are carried in each request body and used only for the lifetime of that call.
-- **The only server-side state** is a short-lived Robinhood session token, cached in memory per username to avoid re-login on every call. It expires with the token's own `exp` claim and is invalidated automatically on any `401` from Robinhood.
-- **Plain HTTP, wide-open CORS.** The service does no TLS and answers `Access-Control-Allow-Origin: *` — it's designed for scripts and monitors on a trusted network. Put it behind a reverse proxy if it needs to leave one.
+- **The only server-side state** is a short-lived Robinhood session token, cached in memory per username to avoid re-login on every call. The cache is capped (128 entries, expired-first eviction), expires with the token's own `exp` claim, and is invalidated automatically on any `401` from Robinhood.
+- **CORS is off by default.** No cross-origin browser access until `CORS_ALLOWED_ORIGINS` is set explicitly (exact origins, or `*` to allow any). The service speaks plain HTTP — put it behind a reverse proxy if it needs to leave a trusted network.
+- **Bounded everywhere:** 1 MiB request-body cap (413 beyond it), explicit server read/write timeouts, a 30-second timeout on upstream Robinhood calls, size-capped upstream response reads, and graceful shutdown on SIGINT/SIGTERM.
 - **Least-privilege container.** The Docker image runs as a non-root user with a read-only root filesystem and no capabilities.
 
 ## Project structure
 
 ```
 .
-├── main.go                       # the whole API: routes, handlers, Robinhood client, middleware
+├── cmd/robinhood-api/            # entrypoint: config, wiring, server timeouts, graceful shutdown
+├── internal/
+│   ├── config/                   # environment-sourced configuration (Load)
+│   ├── robinhood/                # Robinhood credit API client + session token cache
+│   └── server/                   # HTTP layer: routes, handlers, middleware
 ├── go.mod / go.sum               # single dependency: golang-jwt/jwt/v5
 ├── Dockerfile                    # multi-stage: golang:1.22-alpine builder → scratch runtime
 ├── docker-compose.yml            # local run, host port 7342 → 8080
-└── .github/workflows/publish.yml # multi-arch build → GHCR on main pushes and v* tags
+└── .github/workflows/publish.yml # multi-arch build → GHCR + GitHub Release on main / v* tags
 ```
+
+## Releases
+
+Versioned images are published to GHCR automatically:
+
+- Push a `v*` tag — `git tag v2.0.0 && git push origin v2.0.0` — and the [publish workflow](.github/workflows/publish.yml) builds the multi-arch image, publishes it under `2.0.0`, `2.0`, `2`, `v2.0.0`, and `sha-<commit>` tags, and opens a GitHub Release with generated notes.
+- Every push to `main` refreshes the floating `:main` tag.
+
+The API follows [semantic versioning](https://semver.org): breaking changes to request/response behavior bump the major. (v2.0.0's breaking change: CORS is off unless `CORS_ALLOWED_ORIGINS` is set.)
 
 ## License
 
