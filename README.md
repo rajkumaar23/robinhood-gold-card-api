@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="banner.png" alt="Robinhood Gold Card API — a teal mascot peeking over a glowing black credit card with gold accents on a dark dotted grid" width="100%">
+
 # Robinhood Gold Card API
 
 **A minimal, stateless Go service that turns the Robinhood Gold Card's private credit-card API into a clean JSON HTTP interface — balance, transactions, health.**
